@@ -105,7 +105,7 @@ print_manual_snippet() {
 Add this entry to $CONFIG_FILE:
 
 {
-  "plugin": ["$PLUGIN"]
+  "plugins": ["$PLUGIN"]
 }
 EOF
 }
@@ -114,18 +114,18 @@ if [ "$NO_CONFIG" = "1" ]; then
   echo "Skipping the OpenCode config (--no-config)."
   print_manual_snippet
   echo
-  echo 'Done. Restart OpenCode to load the plugin.'
+  echo 'Done. OpenCode loads the plugin once you add it to the config.'
   exit 0
 fi
 
 if [ ! -e "$CONFIG_FILE" ]; then
   mkdir -p "$CONFIG_DIR"
-  printf '{"plugin": ["%s"]}\n' "$PLUGIN" >"$CONFIG_FILE"
+  printf '{"plugins": ["%s"]}\n' "$PLUGIN" >"$CONFIG_FILE"
   printf 'Created %s.\n' "$CONFIG_FILE"
 else
   printf 'Updating %s ...\n' "$CONFIG_FILE"
   set +e
-  CONFIG_FILE="$CONFIG_FILE" PLUGIN="$PLUGIN" bun -e '
+  __bun_out="$(CONFIG_FILE="$CONFIG_FILE" PLUGIN="$PLUGIN" bun -e '
 const fs = require("node:fs");
 const configPath = process.env.CONFIG_FILE;
 const plugin = process.env.PLUGIN;
@@ -151,30 +151,81 @@ if (config === null || typeof config !== "object" || Array.isArray(config)) {
   process.exit(4);
 }
 
-const current = config.plugin === undefined ? [] : config.plugin;
+// Two spellings of one Windows path: a trailing slash, or the case of the
+// drive letter. Used only for comparison; stored values are kept as written.
+const sameEntry = (stored, wanted) => {
+  if (typeof stored !== "string") return false;
+  if (stored === wanted) return true;
+  const trim = (value) => (value.endsWith("/") ? value.slice(0, -1) : value);
+  const a = trim(stored);
+  const b = trim(wanted);
+  if (a === b) return true;
+  // A Windows file URL names the same folder whatever the case of the drive
+  // letter.
+  if (/^file:\/\/\/[a-zA-Z]:\//.test(a) && /^file:\/\/\/[a-zA-Z]:\//.test(b)) {
+    return a.toLowerCase() === b.toLowerCase();
+  }
+  return false;
+};
+
+const current = config.plugins === undefined ? [] : config.plugins;
 if (!Array.isArray(current)) {
-  console.error("install.sh: the \"plugin\" entry in " + configPath + " is not a list.");
+  console.error("install.sh: the \"plugins\" entry in " + configPath + " is not a list.");
   process.exit(5);
 }
 
-if (!current.includes(plugin)) current.push(plugin);
-config.plugin = current;
+let appended = false;
+if (!current.some((entry) => sameEntry(entry, plugin))) {
+  current.push(plugin);
+  appended = true;
+}
+config.plugins = current;
+
+// The deprecated "plugin" key still loads, but "plugins" is the documented
+// one. An entry for this plugin that sits under it is moved out, so the plugin
+// is not listed twice and does not depend on a deprecated key. Any other entry
+// under the deprecated key is left as it is, and so is a value that is neither
+// a list nor the one string this installer writes.
+let migrated = false;
+if (config.plugin !== undefined && (Array.isArray(config.plugin) || typeof config.plugin === "string")) {
+  const entries = Array.isArray(config.plugin) ? config.plugin : [config.plugin];
+  const kept = entries.filter((entry) => !sameEntry(entry, plugin));
+  if (kept.length !== entries.length) {
+    if (kept.length === 0) delete config.plugin;
+    else config.plugin = kept;
+    migrated = true;
+  }
+}
 
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const backup = configPath + ".bak-" + stamp;
 fs.copyFileSync(configPath, backup);
 fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n");
 console.log("Backed up the previous config to " + backup);
-'
+if (appended) console.log("APPENDED=1");
+if (migrated) console.log("MIGRATED=1");
+' 2>&1)"
   status=$?
   set -e
   if [ "$status" -ne 0 ]; then
+    # The inline script's own message was captured above; it names the reason
+    # and has to reach the user.
+    printf '%s\n' "$__bun_out" >&2
     printf 'install.sh: %s was not modified.\n' "$CONFIG_FILE" >&2
     print_manual_snippet >&2
     exit "$status"
   fi
-  printf 'Added the plugin to %s.\n' "$CONFIG_FILE"
+  # The inline script's own messages were captured; the user still gets them.
+  printf '%s\n' "$(printf '%s' "$__bun_out" | grep -v -e '^MIGRATED=1$' -e '^APPENDED=1$')"
+  if printf '%s' "$__bun_out" | grep -q '^MIGRATED=1$'; then
+    printf 'Moved the plugin from the deprecated plugin key to plugins in %s.\n' "$CONFIG_FILE"
+  fi
+  if printf '%s' "$__bun_out" | grep -q '^APPENDED=1$'; then
+    printf 'Added the plugin to %s.\n' "$CONFIG_FILE"
+  else
+    printf '%s already lists the plugin; rewriting it unchanged.\n' "$CONFIG_FILE"
+  fi
 fi
 
 echo
-echo 'Done. Restart OpenCode to load the plugin.'
+echo 'Done. OpenCode loads the plugin from the saved config.'

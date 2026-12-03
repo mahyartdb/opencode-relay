@@ -43,8 +43,23 @@ function Show-RelaySnippet {
     Write-Output "Add this entry to ${File}:"
     Write-Output ''
     Write-Output '{'
-    Write-Output ('  "plugin": ["{0}"]' -f $Plugin)
+    Write-Output ('  "plugins": ["{0}"]' -f $Plugin)
     Write-Output '}'
+}
+
+# Whether two spellings name the same plugin entry. A trailing slash and the
+# case of a Windows drive letter are the two ways one folder is spelled twice;
+# used only for comparison, stored values are kept as written.
+function Same-RelayEntry {
+    param([string]$Stored, [string]$Wanted)
+    if ($Stored -ceq $Wanted) { return $true }
+    $a = if ($Stored.EndsWith('/')) { $Stored.Substring(0, $Stored.Length - 1) } else { $Stored }
+    $b = if ($Wanted.EndsWith('/')) { $Wanted.Substring(0, $Wanted.Length - 1) } else { $Wanted }
+    if ($a -ceq $b) { return $true }
+    if ($a -match '^file:///[a-zA-Z]:/' -and $b -match '^file:///[a-zA-Z]:/') {
+        return $a.ToLower() -eq $b.ToLower()
+    }
+    return $false
 }
 
 function Test-RelayCommand {
@@ -218,7 +233,7 @@ if ($noConfig) {
     Write-Output 'Skipping the OpenCode config (--no-config).'
     Show-RelaySnippet -File $configFile -Plugin $plugin
     Write-Output ''
-    Write-Output 'Done. Restart OpenCode to load the plugin.'
+    Write-Output 'Done. OpenCode loads the plugin once you add it to the config.'
     return
 }
 
@@ -227,7 +242,7 @@ if (-not (Test-Path -LiteralPath $configFile)) {
     if ($configParent -and -not (Test-Path -LiteralPath $configParent)) {
         New-Item -ItemType Directory -Force -Path $configParent | Out-Null
     }
-    $configObject = [pscustomobject]@{ plugin = @($plugin) }
+    $configObject = [pscustomobject]@{ plugins = @($plugin) }
     $text = (ConvertTo-RelayJson $configObject) + "`n"
     [IO.File]::WriteAllText($configFile, $text, (New-Object System.Text.UTF8Encoding($false)))
     Write-Output "Created $configFile."
@@ -265,16 +280,16 @@ if (-not (Test-Path -LiteralPath $configFile)) {
     $plugins = $null
     $hasPluginList = $false
     if ($config -is [System.Collections.IDictionary]) {
-        $hasPluginList = $config.Contains('plugin')
-        if ($hasPluginList) { $plugins = $config['plugin'] }
+        $hasPluginList = $config.Contains('plugins')
+        if ($hasPluginList) { $plugins = $config['plugins'] }
     } else {
-        $property = $config.PSObject.Properties['plugin']
+        $property = $config.PSObject.Properties['plugins']
         $hasPluginList = $null -ne $property
         if ($hasPluginList) { $plugins = $property.Value }
     }
 
     if ($hasPluginList -and -not ($plugins -is [array])) {
-        Write-Error "install.ps1: the plugin entry in $configFile is not a list; leaving it untouched."
+        Write-Error "install.ps1: the plugins entry in $configFile is not a list; leaving it untouched."
         Show-RelaySnippet -File $configFile -Plugin $plugin
         return
     }
@@ -282,35 +297,75 @@ if (-not (Test-Path -LiteralPath $configFile)) {
     $appended = $false
     if (-not $hasPluginList) {
         if ($config -is [System.Collections.IDictionary]) {
-            $config['plugin'] = @($plugin)
+            $config['plugins'] = @($plugin)
         } else {
-            $config | Add-Member -NotePropertyName 'plugin' -NotePropertyValue @($plugin)
+            $config | Add-Member -NotePropertyName 'plugins' -NotePropertyValue @($plugin)
         }
         $appended = $true
-    } elseif (@($plugins) -cnotcontains $plugin) {
+    } elseif (-not (@($plugins) | Where-Object { Same-RelayEntry $_ $plugin })) {
         $merged = @($plugins) + @($plugin)
         if ($config -is [System.Collections.IDictionary]) {
-            $config['plugin'] = $merged
+            $config['plugins'] = $merged
         } else {
-            $config.plugin = $merged
+            $config.plugins = $merged
         }
         $appended = $true
     } else {
         Write-Output "$configFile already lists the plugin; rewriting it unchanged."
     }
 
+    # The deprecated `plugin` key still loads, but `plugins` is the documented
+    # one. An entry for this plugin that sits under it is moved out, so the
+    # plugin is not listed twice and does not depend on a deprecated key. Any
+    # other entry under the deprecated key is left as it is, and so is a value
+    # that is neither a list nor the one string this installer writes.
+    $migrated = $false
+    $deprecated = $null
+    $hasDeprecated = $false
+    if ($config -is [System.Collections.IDictionary]) {
+        $hasDeprecated = $config.Contains('plugin')
+        if ($hasDeprecated) { $deprecated = $config['plugin'] }
+    } else {
+        $property = $config.PSObject.Properties['plugin']
+        $hasDeprecated = $null -ne $property
+        if ($hasDeprecated) { $deprecated = $property.Value }
+    }
+    if ($hasDeprecated -and (@($deprecated) | Where-Object { Same-RelayEntry $_ $plugin })) {
+        $kept = @(@($deprecated) | Where-Object { -not (Same-RelayEntry $_ $plugin) })
+        if ($kept.Count -eq 0) {
+            if ($config -is [System.Collections.IDictionary]) {
+                $null = $config.Remove('plugin')
+            } else {
+                $config.PSObject.Properties.Remove('plugin')
+            }
+        } else {
+            if ($config -is [System.Collections.IDictionary]) {
+                $config['plugin'] = $kept
+            } else {
+                $config.plugin = $kept
+            }
+        }
+        $migrated = $true
+    }
+
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $backup = "$configFile.bak-$stamp"
-    Copy-Item -LiteralPath $configFile -Destination $backup
+    # A backup that silently failed would leave the rewrite without a copy of
+    # the original, so the failure stops the script before the config is
+    # rewritten (the bash installer's copyFileSync aborts the same way).
+    Copy-Item -LiteralPath $configFile -Destination $backup -ErrorAction Stop
     Write-Output "Backed up the previous config to $backup"
     $text = (ConvertTo-RelayJson $config) + "`n"
     [IO.File]::WriteAllText($configFile, $text, (New-Object System.Text.UTF8Encoding($false)))
+    if ($migrated) {
+        Write-Output "Moved the plugin from the deprecated plugin key to plugins in $configFile."
+    }
     if ($appended) {
         Write-Output "Added the plugin to $configFile."
-    } else {
+    } elseif (-not $migrated) {
         Write-Output "Rewrote $configFile without adding a duplicate."
     }
 }
 
 Write-Output ''
-Write-Output 'Done. Restart OpenCode to load the plugin.'
+Write-Output 'Done. OpenCode loads the plugin from the saved config.'

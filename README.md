@@ -40,8 +40,10 @@ Both scripts:
 - need [Bun](https://bun.sh) 1.2 or newer;
 - install to `~/.local/share/opencode-relay` (`%USERPROFILE%\.local\share\opencode-relay`
   on Windows) unless `OPENCODE_RELAY_HOME` says otherwise;
-- build `dist/` and add the folder to the `plugin` array in
+- build `dist/` and add the folder to the `plugins` array in
   `~/.config/opencode/opencode.json`, keeping a timestamped backup;
+- move the folder out of the deprecated `plugin` key if it is listed there,
+  leaving every other entry of that key alone;
 - refuse to rewrite a config they cannot parse, and print the snippet to add by
   hand instead.
 
@@ -62,11 +64,14 @@ Then point OpenCode at the folder in `~/.config/opencode/opencode.json`:
 
 ```json
 {
-  "plugin": ["file:///absolute/path/to/opencode-relay"]
+  "plugins": ["file:///absolute/path/to/opencode-relay"]
 }
 ```
 
-Restart OpenCode after changing the config.
+OpenCode watches its config and loads the plugin after a save, so no restart is
+needed; `opencode reload` forces a reload without restarting the server. A
+rebuilt `dist/` is an unwatched local dependency: if OpenCode does not pick a new
+build up on its own, restart it.
 
 ## Use
 
