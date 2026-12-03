@@ -131,6 +131,22 @@ function statusOf(status: ExitStatus): ExitStatus {
   return status === "unknown" ? "untested" : status
 }
 
+/**
+ * Text from storage that the terminal may draw.
+ *
+ * Storage may have been edited by hand, and a name or a region drawn on a
+ * page would draw an escape sequence with it. Everything the RPC layer
+ * refuses at entry time is stripped here as well, so the load path holds the
+ * same guarantee the callers do.
+ */
+function cleanStoredText(value: string): string {
+  return value
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u001b]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
 function healthJson(exit: StoredHealth): Record<string, Schema.Json> {
   const json: Record<string, Schema.Json> = {
     enabled: exit.enabled ?? true,
@@ -257,9 +273,11 @@ function decodeRelay(value: unknown): RelayRecord | undefined {
   return {
     kind: "relay",
     id: relay.id,
-    name: relay.name,
+    // Storage may have been edited by hand, and both fields are drawn on the
+    // exit's page: a control character in either would be drawn as one.
+    name: cleanStoredText(relay.name),
     project: relay.project,
-    region: relay.region,
+    region: cleanStoredText(relay.region),
     url: relay.url,
     access: relay.access,
     accountId: relay.accountId,
@@ -276,7 +294,7 @@ function decodeProxy(value: unknown): ProxyRecord | undefined {
   return {
     kind: "proxy",
     id: proxy.id,
-    name: proxy.name,
+    name: cleanStoredText(proxy.name),
     url: proxy.url,
     ...healthOf(proxy),
   }

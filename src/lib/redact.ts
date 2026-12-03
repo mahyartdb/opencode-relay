@@ -6,11 +6,24 @@
  * first. The helper lives in one place so a second copy cannot forget a case.
  */
 
+/**
+ * The shortest value worth hiding.
+ *
+ * A one- or two-character secret would be found inside ordinary words, and
+ * replacing it there would turn the message into something unreadable.
+ */
+const MIN_SECRET_LENGTH = 3
+
 /** Takes every secret out of a text, so it can be shown or logged. */
 export function redact(text: string, secrets: readonly (string | undefined)[]): string {
   let out = text
-  for (const secret of secrets) {
-    if (!secret || secret.length === 0) continue
+  // Longest first: a secret that contains another one would otherwise be cut
+  // apart by the shorter match, and its remaining part would stay in the text.
+  const ordered = [...secrets].filter(
+    (secret): secret is string => secret !== undefined && secret.length >= MIN_SECRET_LENGTH,
+  )
+  ordered.sort((left, right) => right.length - left.length)
+  for (const secret of ordered) {
     out = out.split(secret).join("***")
   }
   return out

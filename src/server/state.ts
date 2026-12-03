@@ -37,6 +37,7 @@ import {
   toExitSummary,
 } from "../lib/types.ts"
 import { nextExit } from "../lib/routing.ts"
+import { redact } from "../lib/redact.ts"
 import {
   ACCOUNTS_KEY,
   PROXIES_KEY,
@@ -282,6 +283,21 @@ export interface PickResult {
   readonly reason: string
 }
 
+/**
+ * The text of a storage failure.
+ *
+ * The storage is the host's, and a rejection is not always an Error: one whose
+ * text cannot be read at all would otherwise be thrown out of the handler that
+ * is supposed to redact it, and reach the caller unredacted.
+ */
+function failureText(reason: unknown): string {
+  try {
+    return reason instanceof Error ? reason.message : String(reason)
+  } catch {
+    return "the storage failed without a readable reason"
+  }
+}
+
 /** What the plugin knows about one exit, in memory and on disk. */
 export class RelayState {
   private readonly storage: StorageDomain
@@ -439,13 +455,77 @@ export class RelayState {
     // A write that fails must not be reported as a write that landed: the
     // change is in memory but not on disk, and the caller has to know.
     const next = tail.then(write).catch((reason: unknown) => {
-      throw new StorageError(key, reason)
+      // The lists hold secrets in the clear, and a storage layer may quote the
+      // value it failed to persist. The reason travels to toasts and notes, so
+      // every stored secret is taken out of it before it goes anywhere.
+      //
+      // The lists are read here and not when the write was queued: a write
+      // serializes them when it runs, so a record added by an earlier write
+      // can be in the quoted value. This catch still runs before the caller
+      // rolls its own change back. A record a caller *removed* before queueing
+      // is not in a list here — its stored value no longer holds it either —
+      // so only a layer quoting a pre-image of the removal could name it, and
+      // that pre-image is gone from disk by the time this runs.
+      throw new StorageError(key, redact(failureText(reason), this.storedSecrets()))
     })
     this.writeQueues.set(
       key,
       next.catch(() => {}),
     )
     return next
+  }
+
+  /**
+   * Every secret the stored records hold, in each form a storage layer could
+   * quote it in.
+   *
+   * A failure may quote the record as JSON, in which a quote or a backslash in
+   * a token is escaped; it may quote a proxy address without its scheme; and
+   * it may quote credentials as they were typed rather than as they are
+   * stored. Each of those spellings has to be taken out too.
+   */
+  private storedSecrets(): string[] {
+    const secrets = [
+      ...this.accountList.map((account) => account.token),
+      ...this.relayList.map((relay) => relay.access),
+    ]
+    for (const proxy of this.proxyList) {
+      secrets.push(proxy.url)
+      // The address without the scheme still carries the credentials. A url
+      // without "//" can only come from hand-edited storage, where there is
+      // nothing to strip, so the whole url is the fallback.
+      const at = proxy.url.indexOf("//")
+      if (at >= 0) secrets.push(proxy.url.slice(at + 2))
+      let parsed: URL
+      try {
+        parsed = new URL(proxy.url)
+      } catch {
+        // Storage may have been edited by hand: an address that cannot be
+        // read is still hidden as a whole, and the other secrets go on.
+        continue
+      }
+      // A credential may also hold a percent-escape that does not decode.
+      const decode = (value: string): string => {
+        try {
+          return decodeURIComponent(value)
+        } catch {
+          return value
+        }
+      }
+      // Both spellings are hidden: a layer may quote the credential as it was
+      // typed (decoded) or as it is stored (encoded).
+      const user = decode(parsed.username)
+      const password = decode(parsed.password)
+      if (parsed.username.length > 0) secrets.push(`${user}:${password}`, user, parsed.username)
+      if (parsed.password.length > 0) secrets.push(password, parsed.password)
+    }
+    // A token written into JSON has its quotes and backslashes escaped; the
+    // escaped spelling of a value without either is the value itself, so it
+    // is not added twice.
+    return secrets.flatMap((secret) => {
+      const escaped = JSON.stringify(secret).slice(1, -1)
+      return escaped === secret ? [secret] : [secret, escaped]
+    })
   }
 
   /**

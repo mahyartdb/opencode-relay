@@ -1,8 +1,29 @@
 import { describe, expect, test } from "bun:test"
 import { proxyRequest, relayRequest } from "../src/lib/routing.ts"
+import { redact } from "../src/lib/redact.ts"
+import { regionLabel } from "../src/lib/types.ts"
 import type { ProxyRecord, RelayRecord } from "../src/lib/types.ts"
 import { registerHooks, ROTATE_DELAY_MS } from "../src/server/hooks.ts"
 import { RelayState, StorageError, COOLDOWN_BASE_MS } from "../src/server/state.ts"
+
+describe("redact", () => {
+  test("takes the longest secret out first, so a shorter one cannot cut it apart", () => {
+    expect(redact("token longtok done", ["longtok", "long"])).toBe("token *** done")
+    // The full URL is longer than the bare credential it contains, so the
+    // whole address goes first and nothing of it is left behind.
+    expect(redact("http://u:key123@h:8080", ["key123", "http://u:key123@h:8080"])).toBe("***")
+  })
+
+  test("a secret too short to be safe is kept, and so is nothing", () => {
+    // A one- or two-character secret would be found inside ordinary words.
+    expect(redact("ab in abc", ["ab"])).toBe("ab in abc")
+    expect(redact("keep this", [undefined, ""])).toBe("keep this")
+  })
+
+  test("every spelling of a secret goes", () => {
+    expect(redact('{"access":"a\\"b\\\\c"}', ["a\"b\\c", 'a\\"b\\\\c'])).toBe('{"access":"***"}')
+  })
+})
 
 /**
  * The state rules that keep an exit from serving when it should not.
@@ -1457,6 +1478,51 @@ describe("flush", () => {
     await expect(writing).rejects.toThrow(/relays/)
     await flushing
     expect(flushed).toBe(true)
+  })
+})
+
+describe("storage that was edited by hand", () => {
+  test("a region or name carrying an escape sequence is cleaned at load", async () => {
+    // The RPC entry points refuse control characters, but storage itself may
+    // have been written by hand: the load path has to hold the same
+    // guarantee, or a hand-edited region is drawn on the exit's page.
+    const storage = memoryStorage()
+    storage.store.set("relays", [
+      {
+        kind: "relay",
+        id: "r1",
+        name: "bad\u001b[31mname",
+        region: "ar\u001b[2Jn1",
+        project: "p",
+        url: "https://relay.example.com",
+        access: "k",
+        accountId: "a",
+        enabled: true,
+        status: "untested",
+        createdAt: 1,
+      },
+    ])
+    storage.store.set("proxies", [
+      {
+        kind: "proxy",
+        id: "p1",
+        name: "bad\u001b[2Jproxy",
+        url: "http://10.0.0.7:3128",
+        enabled: true,
+        status: "untested",
+        createdAt: 1,
+      },
+    ])
+    const state = new RelayState(storage as never)
+    await state.load()
+
+    const relayExit = state.relay("r1")
+    expect(relayExit?.name).toBe("badname")
+    expect(relayExit?.region).toBe("arn1")
+    const proxyExit = state.proxy("p1")
+    expect(proxyExit?.name).toBe("badproxy")
+    // The drawn label is built from the cleaned region.
+    expect(regionLabel(relayExit?.region ?? "")).not.toContain("\u001b")
   })
 })
 
