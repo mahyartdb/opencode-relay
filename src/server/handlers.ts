@@ -699,7 +699,9 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
         const deployed = await deployOne({
           state,
           account,
-          region: input.region,
+          // The region is drawn on the exit's page, so it is cleaned like a
+          // name: the caller may not be the menu.
+          region: safeName(input.region),
           name: input.name !== undefined ? safeName(input.name) : undefined,
           runtime: input.runtime,
         })
@@ -720,11 +722,14 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
 
     /** Deploy the same relay to several regions in one conversation. */
     deployRelays: async (input) => {
+      // The region is drawn on the exit's page, so it is cleaned like a
+      // name: the caller may not be the menu.
+      const regions = input.regions.map((region) => safeName(region))
       const account = state.account(input.accountId)
       if (!account) {
         return {
           deployed: [],
-          failed: input.regions.map((region) => ({
+          failed: regions.map((region) => ({
             region,
             message: "The account is not there any more.",
           })),
@@ -735,9 +740,9 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
       // A shared label across several regions would name every relay the
       // same, and the exits list would be a list of twins. The region makes
       // each entry readable; a single-region deploy keeps the plain label.
-      const shared = input.name !== undefined && input.regions.length > 1
+      const shared = input.name !== undefined && regions.length > 1
       const baseName = input.name !== undefined ? safeName(input.name) : undefined
-      for (const region of input.regions) {
+      for (const region of regions) {
         try {
           deployed.push(
             await deployOne({
@@ -806,7 +811,8 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
         // A relay that was brought here was not deployed by this plugin, so it
         // has no project of its own and no account behind it.
         project: "",
-        region: input.region ?? "",
+        // The region is drawn on the exit's page, so it is cleaned like a name.
+        region: safeName(input.region ?? ""),
         url,
         access: input.access,
         accountId: "",

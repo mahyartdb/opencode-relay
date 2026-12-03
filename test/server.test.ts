@@ -48,6 +48,8 @@ interface StatusAnswer {
     readonly enabled: boolean
     readonly url: string
     readonly project?: string
+    readonly region?: string
+    readonly regionLabel?: string
     readonly accountId?: string
     readonly statusLabel: string
     readonly lastError?: string
@@ -1863,6 +1865,31 @@ describe("the server half", () => {
     }
   })
 
+  test("a tracked relay with control characters in its region is cleaned", async () => {
+    const app = await start()
+    try {
+      // A region code is drawn on the exit's page through its label, exactly
+      // like a name is: an escape sequence in it would be drawn as one. The
+      // address is loopback so nothing leaves the machine to probe it.
+      const answer = (await app.call("addRelay", {
+        name: "tracked",
+        url: "http://127.0.0.1:9",
+        access: ACCESS,
+        region: "ar\u001b[2Jn1",
+      })) as { region?: string; regionLabel?: string }
+
+      const status = (await app.call("status")) as StatusAnswer
+      const relay = status.exits.find((exit) => exit.kind === "relay")
+      expect(relay?.region).toBe("arn1")
+      expect(relay?.regionLabel).not.toContain("\u001b")
+      // The RPC answer is built from the same record.
+      expect(answer.region).toBe("arn1")
+      expect(answer.regionLabel).not.toContain("\u001b")
+    } finally {
+      await app.dispose()
+    }
+  })
+
   test("a change that could not be saved is reported as such", async () => {
     // The disk is full: the relay is in memory but never on disk.
     const app = await start(true, undefined, ["relays"])
@@ -1880,6 +1907,106 @@ describe("the server half", () => {
       expect(answer.message).toContain("Could not save the change")
       expect(answer.message).toContain("relays")
       expect(answer.data?.message).toContain("relays")
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("a storage failure never carries a stored secret back to the caller", async () => {
+    // A storage layer may quote the value it failed to persist, and the value
+    // holds secrets in the clear. The stub fails two kinds of write, so the
+    // quoted payloads carry a relay record AND a proxy record: the reason then
+    // genuinely contains every secret below, and each spelling the failure
+    // could quote (whole, JSON-escaped, percent-decoded, bare fragment) has to
+    // be taken out of it for these assertions to pass.
+    const app = await start()
+    try {
+      const ACCOUNT_TOKEN = 'vercel-token-a"b\\c-x'
+      const PROXY_URL = "http://alice:s3cret-pw@10.0.0.7:3128"
+      // Both records are seeded while storage still works, so their secrets
+      // are in the lists for every later failing write. The account's seed
+      // goes through the RPC with the fetch to Vercel answered by a stub, so
+      // the test stays off the network.
+      await app.call("addProxies", { text: PROXY_URL })
+      const originalFetch = globalThis.fetch
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ teams: [{ id: "t1", billing: { plan: "hobby" } }], projects: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch
+      try {
+        const added = await app.call("addAccount", { name: "acc", token: ACCOUNT_TOKEN })
+        expect(added).not.toHaveProperty("tag")
+      } finally {
+        globalThis.fetch = originalFetch
+      }
+
+      // Now storage starts failing for the two lists that hold those secrets,
+      // so a quoted payload genuinely carries a relay record AND a proxy
+      // record: each spelling the failure could quote (whole, JSON-escaped,
+      // percent-decoded, bare fragment) has to be taken out of the reason for
+      // the assertions below to pass.
+      const set = app.context.storage.set
+      app.context.storage.set = (async (key: string, value: unknown) => {
+        if (key !== "relays" && key !== "proxies") return set(key, value)
+        throw new Error(`value too large: ${JSON.stringify(value)}`)
+      }) as typeof app.context.storage.set
+
+      const answer = (await app.call("addRelay", { name: "local", url, access: ACCESS })) as {
+        tag?: string
+        message?: string
+        data?: { message?: string }
+      }
+
+      expect(answer.tag).toBe("storage_failed")
+      const shown = JSON.stringify([answer.message, answer.data?.message])
+      // The redaction actually replaced something.
+      expect(shown).toContain("***")
+      expect(shown).not.toContain(ACCESS)
+      expect(shown).not.toContain("s3cret-pw")
+      expect(shown).not.toContain("alice:s3cret-pw")
+      expect(shown).not.toContain(PROXY_URL)
+      expect(shown).not.toContain("10.0.0.7:3128")
+      expect(shown).not.toContain(ACCOUNT_TOKEN)
+      // The JSON-escaped spelling of a token that itself carries quotes and
+      // backslashes must not survive either: that spelling is a different
+      // string from the raw one.
+      const escaped = JSON.stringify(ACCOUNT_TOKEN).slice(1, -1)
+      expect(escaped).not.toBe(ACCOUNT_TOKEN)
+      expect(shown).not.toContain(escaped)
+      // ...and the percent-decoded and bare-fragment spellings of the proxy's
+      // userinfo, which the URL stores encoded.
+      expect(shown).not.toContain("alice%3As3cret-pw")
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  test("a storage failure whose reason cannot be read is still reported", async () => {
+    // A rejection that is not an Error, and whose String() throws, would
+    // otherwise break out of the handler that is supposed to redact it and
+    // replace the failure with a different one.
+    const app = await start()
+    try {
+      const set = app.context.storage.set
+      const hostile = Object.create(null)
+      Object.defineProperty(hostile, "toString", {
+        value: () => {
+          throw new Error("cannot stringify me")
+        },
+      })
+      app.context.storage.set = (async (key: string, value: unknown) => {
+        if (key !== "relays") return set(key, value)
+        throw hostile
+      }) as typeof app.context.storage.set
+
+      const answer = (await app.call("addRelay", { name: "local", url, access: ACCESS })) as {
+        tag?: string
+        message?: string
+      }
+      expect(answer.tag).toBe("storage_failed")
+      expect(answer.message).toContain("Could not save the change")
+      expect(answer.message).not.toContain("cannot stringify me")
     } finally {
       await app.dispose()
     }
