@@ -70,6 +70,28 @@ describe("parseProxyList", () => {
     )
   })
 
+  test("refuses two IP:port sides, because either could be the address", () => {
+    const parsed = parseProxyList("1.2.3.4:8080@5.6.7.8:8080")
+
+    expect(parsed.proxies).toEqual([])
+    expect(parsed.invalid).toEqual([
+      { value: "***@***", reason: "that address is ambiguous: write it as scheme://user:pass@host:port" },
+    ])
+  })
+
+  test("keeps an ordinary dotted username with a numeric password", () => {
+    // A behaviour guard, not fix coverage: this passes with and without the
+    // two-IP refusal, and pins that the refusal was not made broader.
+    // `alice.smith:12345` reads as a dotted host with a port, exactly like an
+    // address does. The side after the @ is still taken as the address.
+    expect(parseProxyUrl("alice.smith:12345@1.2.3.4:8080")?.url).toBe(
+      "http://alice.smith:12345@1.2.3.4:8080",
+    )
+    expect(parseProxyUrl("john.doe:123456@proxy.example.com:8080")?.url).toBe(
+      "http://john.doe:123456@proxy.example.com:8080",
+    )
+  })
+
   test("keeps a separator inside a password instead of splitting the token", () => {
     const parsed = parseProxyList(`
       socks5://user:p;ss@host:1080
@@ -158,6 +180,22 @@ describe("parseProxyList", () => {
       "http://5.6.7.8:8002",
       "http://9.9.9.9:8003",
     ])
+  })
+
+  test("reads an IPv6 host from JSON without brackets", () => {
+    const parsed = parseProxyList(JSON.stringify([{ host: "2001:db8::1", port: 1080, protocol: "socks5" }]))
+
+    expect(parsed.invalid).toEqual([])
+    expect(parsed.proxies.map((proxy) => proxy.url)).toEqual(["socks5://[2001:db8::1]:1080"])
+  })
+
+  test("reads an IPv6 host with credentials from JSON without brackets", () => {
+    const parsed = parseProxyList(
+      JSON.stringify([{ host: "2001:db8::1", port: 1080, protocol: "socks5", username: "bob", password: "secret" }]),
+    )
+
+    expect(parsed.invalid).toEqual([])
+    expect(parsed.proxies.map((proxy) => proxy.url)).toEqual(["socks5://bob:secret@[2001:db8::1]:1080"])
   })
 
   test("reports each JSON entry it cannot convert, in order", () => {

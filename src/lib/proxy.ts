@@ -305,30 +305,43 @@ function readToken(
   }
 
   // host:port@user:pass puts the credentials after the address. Detect it by
-  // noticing that the part after the @ is not a host:port at all — but when
-  // BOTH sides read as host:port, the sides are ambiguous, and the address
-  // is the side that looks like a machine: an IP literal, localhost, or a
-  // dotted name. Taking the other side would store a password as a port and
-  // show it in the menu.
-  if (auth !== undefined && splitHostPort(auth) !== undefined && splitHostPort(hostPart) === undefined) {
-    const swap = auth
-    auth = hostPart
-    hostPart = swap
-  } else if (auth !== undefined && splitHostPort(auth) !== undefined && splitHostPort(hostPart) !== undefined) {
-    if (!looksLikeAddress(hostPart) && looksLikeAddress(auth)) {
-      const swap = auth
+  // noticing that the part after the @ is not a host:port at all. When BOTH
+  // sides read as host:port, a side is taken for credentials when it does not
+  // look like a machine: two IPs are refused because an IP is never a
+  // username, and so are two sides that are neither. A dotted name can still
+  // be a username (`john.doe:12345`), so that case cannot be told apart and
+  // the side after the @ keeps being read as the address. Taking the wrong
+  // side would store a password as a port and show it in the menu.
+  const beforeAt = auth === undefined ? undefined : splitHostPort(auth)
+  if (beforeAt !== undefined && beforeAt.port !== undefined) {
+    // The branch only exists because `auth` parsed, so it is a string; the
+    // local keeps that while the swap below reassigns it.
+    const credentials = auth
+    if (credentials === undefined) return
+    const afterAt = splitHostPort(hostPart)
+    if (afterAt === undefined || afterAt.port === undefined) {
       auth = hostPart
-      hostPart = swap
-    } else if (!looksLikeAddress(hostPart) && !looksLikeAddress(auth)) {
-      // Neither side is a machine, so there is no way to tell the address
-      // from the credentials: `intranet:3128@bob:44731` could be either.
-      // Guessing would store a password as a port and show it in the menu,
-      // so the entry is refused and the user is told how to write it.
-      invalid(
-        redactProxyToken(value),
-        "that address is ambiguous: write it as scheme://user:pass@host:port",
-      )
-      return
+      hostPart = credentials
+    } else {
+      const afterIsMachine = looksLikeAddress(hostPart)
+      const beforeIsMachine = looksLikeAddress(credentials)
+      const bothIPs = net.isIP(beforeAt.host) !== 0 && net.isIP(afterAt.host) !== 0
+      if (bothIPs || (!afterIsMachine && !beforeIsMachine)) {
+        // Neither side is a machine either, so there is no way to tell the
+        // address from the credentials: `intranet:3128@bob:44731` could be
+        // either. Guessing would store a password as a port and show it in
+        // the menu, so the entry is refused and the user is told how to write
+        // it.
+        invalid(
+          redactProxyToken(value),
+          "that address is ambiguous: write it as scheme://user:pass@host:port",
+        )
+        return
+      }
+      if (!afterIsMachine && beforeIsMachine) {
+        auth = hostPart
+        hostPart = credentials
+      }
     }
   }
 
@@ -352,7 +365,14 @@ function finish(
 ): void {
   const host = rawHost.replace(/^\[|\]$/g, "").trim()
   if (!validHost(host)) {
-    invalid(redactProxyToken(original), `"${host}" is not a host name or an IP address`)
+    // The host comes from a paste, so it is cleaned before it is quoted back:
+    // a control character in it would be drawn in the dialog, and a quote in
+    // it would break the quoting of this message.
+    const shown = host
+      .replace(/["\\]/g, "")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u001b]/g, "")
+      .trim()
+    invalid(redactProxyToken(original), `"${shown}" is not a host name or an IP address`)
     return
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -384,7 +404,12 @@ function finish(
   }
   const proxy = buildProxy(scheme, host, port, username, password)
   if (!proxy) {
-    invalid(redactProxyToken(original), "the entry could not be turned into a proxy URL")
+    // An IPv4-mapped or zoned IPv6 address is spelled differently by the URL
+    // parser than by the paste, so the two never compare equal here.
+    const reason = net.isIPv6(host)
+      ? "that IPv6 address cannot be a proxy address: write an IPv4-mapped one as plain IPv4, and leave out a zone id (%eth0)"
+      : "the entry could not be turned into a proxy URL"
+    invalid(redactProxyToken(original), reason)
     return
   }
   add(proxy)
@@ -413,7 +438,10 @@ function jsonEntry(item: unknown): string | { readonly reason: string } {
     typeof username === "string" && username.length > 0
       ? `${encodeURIComponent(username)}${typeof password === "string" ? `:${encodeURIComponent(password)}` : ""}@`
       : ""
-  return `${prefix}${auth}${host}:${portText}`
+  // A JSON list writes an IPv6 host bare: without brackets its colons would
+  // run into the port and read as one unreadable colon list.
+  const hostPart = net.isIPv6(host) ? `[${host}]` : host
+  return `${prefix}${auth}${hostPart}:${portText}`
 }
 
 /**
