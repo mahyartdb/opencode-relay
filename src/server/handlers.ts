@@ -226,6 +226,7 @@ function describeState(options: {
     // counted in their own sentence above, so they are left out here rather
     // than reported twice.
     const counted = new Set(exhausted)
+    const exitById = new Map(exits.map((entry) => [entry.id, entry] as const))
     const paused: string[] = []
     const limited: string[] = []
     const untested: string[] = []
@@ -233,7 +234,7 @@ function describeState(options: {
     const silent: string[] = []
     for (const id of otherSkipped) {
       if (counted.has(id)) continue
-      const exit = exits.find((entry) => entry.id === id)
+      const exit = exitById.get(id)
       if (exit === undefined) continue
       const reason = pickReasons.get(id)
       if (reason !== undefined) {

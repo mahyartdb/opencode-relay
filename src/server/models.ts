@@ -25,6 +25,7 @@ type ClientModel = Awaited<ReturnType<Context["model"]["list"]>>["data"][number]
  */
 export class ModelCatalog {
   private cached: { readonly at: number; readonly models: RoutableModel[] } | undefined
+  private index: Map<string, RoutableModel> | undefined
   private failure: string | undefined
 
   constructor(private readonly context: Context) {}
@@ -65,7 +66,12 @@ export class ModelCatalog {
           : {}),
       }))
     // An empty list means the server had nothing to say, which is worth asking again.
-    if (models.length > 0) this.cached = { at: now, models }
+    if (models.length > 0) {
+      this.cached = { at: now, models }
+      this.index = new Map(models.map((model) => [model.id, model] as const))
+    } else {
+      this.index = undefined
+    }
     return models
   }
 
@@ -77,7 +83,7 @@ export class ModelCatalog {
    * that price along.
    */
   resolve(models: readonly RoutableModel[], modelId: string, _selection: Selection): RoutableModel {
-    const known = models.find((model) => model.id === modelId)
+    const known = this.index?.get(modelId) ?? models.find((model) => model.id === modelId)
     return known ?? { id: modelId, name: modelId }
   }
 }

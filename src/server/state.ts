@@ -1514,10 +1514,11 @@ export class RelayState {
     const advance = options.advance ?? true
     const now = options.now ?? Date.now()
     const all = this.exits()
-    const usable: ExitRecord[] = []
+    const allWithSpeed = all.map((candidate) => this.withSpeed(candidate))
+    const usable: (ExitRecord & { readonly averageMs?: number })[] = []
     const skipped: SkippedExit[] = []
     const excluded = new Map((options.exclude ?? []).map((entry) => [entry.id, entry.reason]))
-    for (const exit of all) {
+    for (const exit of allWithSpeed) {
       // The exit's own reason comes first: an exit that is used up or paused
       // is out of use for that reason, and naming the exclusion instead would
       // hide it behind a problem the user did not have.
@@ -1547,10 +1548,11 @@ export class RelayState {
      * that can serve, so an exit that comes back is served in turn rather
      * than twice in a row.
      */
+    const usableIndex = new Map(usable.map((candidate, index) => [candidate.id, index] as const))
     const rotationStart = (): number => {
       const start = this.rotationStartId
       if (start !== undefined) {
-        const index = usable.findIndex((candidate) => candidate.id === start)
+        const index = usableIndex.get(start) ?? -1
         if (index >= 0) return index
         // The exit the user chose as the start cannot serve right now. The
         // rotation starts at the next one that can, and the chosen exit
@@ -1559,8 +1561,8 @@ export class RelayState {
         for (let step = 1; at >= 0 && step <= all.length; step++) {
           const candidate = all[(at + step) % all.length]
           if (candidate === undefined) continue
-          const index = usable.findIndex((usableExit) => usableExit.id === candidate.id)
-          if (index >= 0) return index
+          const index = usableIndex.get(candidate.id)
+          if (index !== undefined) return index
         }
       }
       const last = this.lastServedId
@@ -1572,15 +1574,15 @@ export class RelayState {
         for (let step = 1; from >= 0 && step <= all.length; step++) {
           const candidate = all[(from + step) % all.length]
           if (candidate === undefined) continue
-          const index = usable.findIndex((usableExit) => usableExit.id === candidate.id)
-          if (index >= 0) return index
+          const index = usableIndex.get(candidate.id)
+          if (index !== undefined) return index
         }
       }
       return this.cursor
     }
     const { exit, cursor } = nextExit(
-      usable.map((candidate) => this.withSpeed(candidate)),
-      all.map((candidate) => this.withSpeed(candidate)),
+      usable,
+      allWithSpeed,
       {
         strategy: this.rules.strategy,
         ...(this.rules.activeExitId !== undefined ? { activeId: this.rules.activeExitId } : {}),

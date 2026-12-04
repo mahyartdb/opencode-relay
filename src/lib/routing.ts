@@ -176,10 +176,11 @@ export function nextExit<T extends ExitCandidate>(
       // exit does not send traffic to something the state already rejected.
       const chosen = usable.find((exit) => exit.id === options.activeId)
       if (chosen) return { exit: chosen, cursor: options.cursor }
+      const usableIds = new Set(usable.map((exit) => exit.id))
       const index = all.findIndex((exit) => exit.id === options.activeId)
       for (let step = 1; index >= 0 && step <= all.length; step++) {
         const candidate = all[(index + step) % all.length]
-        if (candidate && usable.some((exit) => exit.id === candidate.id)) {
+        if (candidate && usableIds.has(candidate.id)) {
           return { exit: candidate, cursor: options.cursor }
         }
       }
