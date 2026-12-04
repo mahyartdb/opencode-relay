@@ -389,6 +389,8 @@ async function deployOne(options: {
   readonly region: string
   readonly name: string | undefined
   readonly runtime: "bun" | "node" | undefined
+  /** Ends the first check early, when the plugin is unloaded under it. */
+  readonly halt?: AbortSignal
 }): Promise<DeployedRelay> {
   const { state, account, region, runtime } = options
   const access = newAccessToken()
@@ -448,8 +450,8 @@ async function deployOne(options: {
   // is in flight makes its answer stale, however recent its own start looks.
   const checkedAt = Date.now()
   const healthEpoch = state.healthEpoch(relay.id)
-  const probe = await probeRelay(relay.url, relay.access)
-  await recordProbe(state, relay.id, probe, checkedAt, healthEpoch)
+  const probe = await probeRelay(relay.url, relay.access, options.halt)
+  await recordProbe(state, relay.id, probe, checkedAt, healthEpoch, options.halt)
   return {
     id: relay.id,
     name: relay.name,
@@ -467,6 +469,10 @@ async function deployOne(options: {
  * A relay that did not answer gets a rest, not a verdict: an exit marked
  * "not answering" without a rest stays out of use until a person tests it,
  * and the user may never know there was a check at all.
+ *
+ * A check the unload ended records nothing. It finishes after the unload's
+ * flush, so its write would land beside the next load, and it would rest a
+ * relay that was never asked to the end.
  */
 async function recordProbe(
   state: RelayState,
@@ -480,7 +486,9 @@ async function recordProbe(
   },
   checkedAt: number,
   healthEpoch: number,
+  halt?: AbortSignal,
 ): Promise<void> {
+  if (halt?.aborted) return
   if (!probe.reachable) {
     // A relay that answered with a status has a problem of its own (a wrong
     // access token, a 500), which is not the same as one that did not answer.
@@ -704,6 +712,7 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
           region: safeName(input.region),
           name: input.name !== undefined ? safeName(input.name) : undefined,
           runtime: input.runtime,
+          halt: tester.haltSignal,
         })
         // The announcement is outside the failure mapping: a failed event
         // dispatch must not be read as a refusal by Vercel.
@@ -751,6 +760,7 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
               region,
               name: shared && baseName !== undefined ? `${baseName} (${regionLabel(region)})` : baseName,
               runtime: input.runtime,
+              halt: tester.haltSignal,
             }),
           )
         } catch (err) {
@@ -825,8 +835,8 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
       // wins over whatever the probe answers.
       const checkedAt = Date.now()
       const healthEpoch = state.healthEpoch(relay.id)
-      const probe = await probeRelay(relay.url, relay.access)
-      await recordProbe(state, relay.id, probe, checkedAt, healthEpoch)
+      const probe = await probeRelay(relay.url, relay.access, tester.haltSignal)
+      await recordProbe(state, relay.id, probe, checkedAt, healthEpoch, tester.haltSignal)
       announceChanged(announce, "relay added")
       return {
         id: relay.id,
@@ -946,8 +956,8 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
         // wins over whatever the probe answers.
         const checkedAt = Date.now()
         const healthEpoch = state.healthEpoch(relay.id)
-        const probe = await probeRelay(relay.url, relay.access)
-        await recordProbe(state, relay.id, probe, checkedAt, healthEpoch)
+        const probe = await probeRelay(relay.url, relay.access, tester.haltSignal)
+        await recordProbe(state, relay.id, probe, checkedAt, healthEpoch, tester.haltSignal)
         announceChanged(announce, "relay updated")
         return { id: relay.id, reachable: probe.reachable, status: probe.status }
       } finally {
@@ -1007,8 +1017,8 @@ export function createHandlers(deps: HandlerDeps): RpcHandlers<typeof Relay> {
           // flight wins over whatever the probe answers.
           const checkedAt = Date.now()
           const healthEpoch = state.healthEpoch(relay.id)
-          const probe = await probeRelay(relay.url, relay.access)
-          await recordProbe(state, relay.id, probe, checkedAt, healthEpoch)
+          const probe = await probeRelay(relay.url, relay.access, tester.haltSignal)
+          await recordProbe(state, relay.id, probe, checkedAt, healthEpoch, tester.haltSignal)
           updated += 1
         } catch (err) {
           // A write that did not land is not a failed redeployment: the relay

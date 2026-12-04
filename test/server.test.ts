@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { createServer, type Server } from "node:http"
+import type { AddressInfo } from "node:net"
 import { startRelay, startTraceStub, traceUrl } from "../tools/relay-harness.ts"
 import { ROTATE_DELAY_MS } from "../src/server/hooks.ts"
 import { relayRequest } from "../src/lib/routing.ts"
@@ -1841,6 +1842,38 @@ describe("the server half", () => {
       expect(status.exits).toHaveLength(0)
     } finally {
       await app.dispose()
+    }
+  })
+
+  test("an unload during a relay's first check leaves the relay untested", async () => {
+    // The relay takes the connection and never answers, so its first check
+    // can only end by the plugin giving up on it.
+    let took!: () => void
+    const seen = new Promise<void>((resolve) => {
+      took = resolve
+    })
+    const silent = createServer(() => took())
+    silent.listen(0, "127.0.0.1")
+    const port = (silent.address() as AddressInfo).port
+    const app = await start()
+    try {
+      // Not awaited: the unload has to land while the first check is in
+      // flight, the way a plugin reload does.
+      const adding = app.call("addRelay", { name: "silent", url: `http://127.0.0.1:${port}`, access: ACCESS })
+      await seen
+
+      await app.dispose()
+      await adding
+
+      // The unload ended the check, not the relay. A verdict written after
+      // the unload's flush would both race the next load and rest a relay
+      // that was never asked to the end.
+      const stored = (app.store.get("relays") as { status: string; lastError?: string }[])[0]
+      expect(stored?.status).toBe("untested")
+      expect(stored?.lastError).toBeUndefined()
+    } finally {
+      silent.closeAllConnections()
+      silent.close()
     }
   })
 

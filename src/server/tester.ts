@@ -160,10 +160,6 @@ async function send(
   return fetchThroughProxy(exit.url, target, init)
 }
 
-function timeout(ms: number): AbortSignal {
-  return AbortSignal.timeout(ms)
-}
-
 /** The body of an answer, read from a copy so the caller still gets it whole. */
 async function bodyOf(response: Response): Promise<string> {
   return (await readBody(response, 3000, 4000)) ?? ""
@@ -308,16 +304,36 @@ export class Tester {
   private timer: ReturnType<typeof setInterval> | undefined
   private running: Promise<void> | undefined
   private stopped = false
+  /**
+   * Aborted by `stop()`, so a check still in flight ends at once.
+   *
+   * A check waits on a network answer, and nothing else can cut it short: a
+   * proxy that drops packets holds its whole budget, and an unload that
+   * waited for it would sit out every check the scan still had to make.
+   */
+  private halt = new AbortController()
   /** The exits a check is already running for, claimed at `test()`'s entry. */
   private readonly inFlight = new Map<string, Promise<TestResult>>()
 
   constructor(private readonly deps: TesterDeps) {}
+
+  /**
+   * The signal `stop()` fires, for a probe that runs outside this tester.
+   *
+   * Read only: only the tester may end its own checks. A caller passes it to
+   * its own request and asks `aborted` afterwards, so a check the unload cut
+   * short is never taken for an answer.
+   */
+  get haltSignal(): AbortSignal {
+    return this.halt.signal
+  }
 
   /** Start the background check. Safe to call twice. */
   start(intervalMs = HEALTH_INTERVAL_MS): void {
     // A tester that was stopped is allowed to run again: without this, every
     // scan after a restart would silently do nothing.
     this.stopped = false
+    this.halt = new AbortController()
     if (this.timer !== undefined) return
     this.timer = setInterval(() => {
       const settings = this.deps.state.settings()
@@ -330,12 +346,16 @@ export class Tester {
   }
 
   /**
-   * Stop the background check and let a running scan finish quietly. The scan
-   * is returned so a dispose can wait for its writes: an immediate reload
-   * that starts while they are still in flight would be clobbered by them.
+   * Stop the background check, end the checks still in flight, and let the
+   * running scan finish. The scan is returned so a dispose can wait for its
+   * writes: an immediate reload that starts while they are still in flight
+   * would be clobbered by them.
    */
   stop(): void | Promise<void> {
     this.stopped = true
+    // Before the scan is handed back: the checks abort the moment the signal
+    // fires, so what the caller awaits is their settling, not their budget.
+    this.halt.abort()
     if (this.timer !== undefined) {
       clearInterval(this.timer)
       this.timer = undefined
@@ -385,6 +405,11 @@ export class Tester {
     return await this.api(exit)
   }
 
+  /** One request's deadline, cut short as well when the tester is stopped. */
+  private deadline(ms: number): AbortSignal {
+    return AbortSignal.any([AbortSignal.timeout(ms), this.halt.signal])
+  }
+
   /** Is the machinery alive, and which address does it use? */
   private async ping(exit: ExitRecord): Promise<TestResult> {
     // The moment the probe started: a slower probe that finishes after a newer
@@ -394,7 +419,13 @@ export class Tester {
     const started = performance.now()
     const elapsed = () => Math.max(0, Math.round(performance.now() - started))
     if (exit.kind === "relay") {
-      const probe = await probeRelay(exit.url, exit.access)
+      const probe = await probeRelay(exit.url, exit.access, this.halt.signal)
+      // A probe the stop ended is not a verdict: the relay was never asked to
+      // the end, so nothing may blame it. The record stays as it was and is
+      // probed again next time.
+      if (this.halt.signal.aborted) {
+        return { ok: false, status: "unknown", code: probe.status, ms: elapsed() }
+      }
       const status: ExitStatus = probe.reachable ? "reachable" : "unreachable"
       await this.record(exit.id, {
         status,
@@ -415,7 +446,7 @@ export class Tester {
         ...(probe.reachable ? {} : { note: "The relay did not answer." }),
       }
     }
-    const signal = timeout(PING_TIMEOUT_MS)
+    const signal = this.deadline(PING_TIMEOUT_MS)
     try {
       const response = await fetchThroughProxy(exit.url, UPSTREAM_TRACE, { signal })
       // The trace answer is a handful of short lines; a captive portal that
@@ -453,6 +484,11 @@ export class Tester {
         ...(note !== undefined ? { note } : {}),
       }
     } catch (error) {
+      // A check the stop ended is not a verdict: the exit was never asked, so
+      // nothing may rest it. The record stays as it was and is checked again.
+      if (this.halt.signal.aborted) {
+        return { ok: false, status: "unknown", code: 0, ms: elapsed() }
+      }
       const note = error instanceof Error ? error.message : String(error)
       // Nothing was learned about the exit: it simply did not answer. A rest
       // is the honest verdict, not a retirement that only another test
@@ -498,7 +534,7 @@ export class Tester {
     // the credentials. The deep check asks for a real completion, which only
     // answers for a request that carries them.
     const headers = replayHeaders(sample, mode === "deep")
-    const signal = timeout(mode === "api" ? API_TIMEOUT_MS : DEEP_TIMEOUT_MS)
+    const signal = this.deadline(mode === "api" ? API_TIMEOUT_MS : DEEP_TIMEOUT_MS)
     let target = UPSTREAM_MODELS
     let init: RequestInit = { method: "GET", headers, signal }
     if (mode === "deep") {
@@ -532,6 +568,10 @@ export class Tester {
     try {
       response = await send(exit, target, init)
     } catch (error) {
+      // Same as the ping: a check the stop ended says nothing about the exit.
+      if (this.halt.signal.aborted) {
+        return { ok: false, status: "unknown", code: 0, ms: elapsed() }
+      }
       const note = error instanceof Error ? error.message : String(error)
       // The exit never answered, so nothing was learned about it. A rest
       // (not a retirement) is the honest verdict: the exit is tried again
@@ -653,7 +693,7 @@ export class Tester {
           max_tokens: 1,
           stream: false,
         }),
-        signal: timeout(CANARY_TIMEOUT_MS),
+        signal: this.deadline(CANARY_TIMEOUT_MS),
       })
       const about = exitHeaders(response)
       if (response.ok) {

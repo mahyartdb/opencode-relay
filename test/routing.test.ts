@@ -563,6 +563,49 @@ describe("readBody", () => {
 
     expect(body?.length).toBe(4000)
   })
+
+  test("a signal ends a read already under way instead of waiting for the timeout", async () => {
+    // The body sends one chunk and then never ends. The first pull is what
+    // proves the read is really under way when the signal fires: aborting
+    // before it would only test the already-aborted case, covered below.
+    let pulled!: () => void
+    const firstPull = new Promise<void>((resolve) => {
+      pulled = resolve
+    })
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode("partial"))
+        pulled()
+      },
+    })
+    const halt = new AbortController()
+    const reading = readBody(new Response(stream), 60_000, 4000, halt.signal)
+    await firstPull
+
+    halt.abort()
+
+    // The read was cut short, so nothing whole was read: the answer is
+    // "nothing", not the partial text and not a two-minute wait.
+    expect(await reading).toBeUndefined()
+  })
+
+  test("a signal that is already aborted reads nothing", async () => {
+    const halt = new AbortController()
+    halt.abort()
+
+    const body = await readBody(new Response('{"hello":"world"}'), 60_000, 4000, halt.signal)
+
+    expect(body).toBeUndefined()
+  })
+
+  test("a signal that never fires leaves the read alone", async () => {
+    const response = new Response('{"hello":"world"}')
+
+    const body = await readBody(response, 60_000, 4000, new AbortController().signal)
+
+    expect(body).toBe('{"hello":"world"}')
+    expect(await response.text()).toBe('{"hello":"world"}')
+  })
 })
 
 /**

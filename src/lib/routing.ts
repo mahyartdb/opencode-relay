@@ -453,13 +453,20 @@ export function parseRetryAfter(value: string | null | undefined, now = Date.now
   return Math.max(0, at - now)
 }
 
-/** The text of an answer's body, read from a copy so the caller still gets it. */
+/**
+ * The text of an answer's body, read from a copy so the caller still gets it.
+ *
+ * A `signal` ends the read early, the same as the timeout does: a caller that
+ * is being stopped must not wait out the timeout on a body that never ends.
+ */
 export async function readBody(
   response: Response,
   timeoutMs = 2000,
   limit = 4000,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
   try {
     const copy = response.clone()
     const body = copy.body
@@ -492,10 +499,20 @@ export async function readBody(
     // causes one) would otherwise be unhandled.
     read.catch(() => {})
     const timedOut = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => {
+      const giveUp = (): void => {
         void reader.cancel().catch(() => {})
         resolve(undefined)
-      }, timeoutMs)
+      }
+      timer = setTimeout(giveUp, timeoutMs)
+      // A signal that is already aborted ends the read at once, and one that
+      // aborts later ends it the moment it fires.
+      if (signal !== undefined) {
+        if (signal.aborted) giveUp()
+        else {
+          onAbort = () => giveUp()
+          signal.addEventListener("abort", onAbort, { once: true })
+        }
+      }
     })
     const text = await Promise.race([read, timedOut])
     return text === undefined ? undefined : text.slice(0, limit)
@@ -503,5 +520,6 @@ export async function readBody(
     return undefined
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort)
   }
 }

@@ -917,6 +917,31 @@ describe("the background tester", () => {
     expect(made.state.exit(second.id)?.status).not.toBe("untested")
     expect(made.state.exit(made.id)?.status).toBe("reachable")
   })
+
+  test("a stop lets a check still in flight go instead of waiting for its timeout", async () => {
+    let arrived!: () => void
+    const firstArrived = new Promise<void>((resolve) => {
+      arrived = resolve
+    })
+
+    // The server takes the check and never answers: on a network that drops
+    // packets silently, this is a proxy that burns the check's whole budget.
+    const made = await setup(async () => {
+      arrived()
+      return new Promise<Response>(() => {})
+    })
+
+    const scanning = made.tester.scan("api")
+    await firstArrived
+
+    // The unload awaits this. Before, it sat out the check's own 30 s budget.
+    const stopped = await Promise.race([
+      Promise.resolve(made.tester.stop()).then(() => "stopped"),
+      Bun.sleep(5_000).then(() => "still waiting"),
+    ])
+    expect(stopped).toBe("stopped")
+    await scanning
+  })
 })
 
 describe("a ping", () => {
@@ -950,6 +975,37 @@ describe("a ping", () => {
     // released, which would let it overwrite a verdict that arrived while it
     // was waiting.
     expect(lastCheck as number).toBeLessThan(releasedAt)
+  })
+
+  test("a stop ends a relay ping still in flight, and records nothing about the relay", async () => {
+    let arrived!: () => void
+    const firstArrived = new Promise<void>((resolve) => {
+      arrived = resolve
+    })
+
+    // The relay takes the ping and never answers.
+    const made = await setup(async () => {
+      arrived()
+      return new Promise<Response>(() => {})
+    })
+
+    const pinging = made.tester.test(made.id, "ping")
+    await firstArrived
+
+    // The unload awaits this. Before, it sat out the probe's own 15 s budget.
+    const stopped = await Promise.race([
+      Promise.resolve(made.tester.stop()).then(() => "stopped"),
+      Bun.sleep(5_000).then(() => "still waiting"),
+    ])
+    expect(stopped).toBe("stopped")
+
+    // The stop ended the check, not the relay: the exit is neither resting nor
+    // blamed, and it is exactly as untested as it was.
+    await pinging
+    const exit = made.state.exit(made.id)
+    expect(exit?.status).toBe("untested")
+    expect(exit?.lastError).toBeUndefined()
+    expect(made.state.coolingExits()).not.toContain(made.id)
   })
 })
 

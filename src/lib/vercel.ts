@@ -463,7 +463,12 @@ export async function recycleRelay(url: string, access: string): Promise<boolean
   }
 }
 
-export async function probeRelay(url: string, access: string): Promise<RelayProbe> {
+export async function probeRelay(
+  url: string,
+  access: string,
+  /** Ends the probe early, when the caller has one: an unload must not wait out the budget. */
+  halt?: AbortSignal,
+): Promise<RelayProbe> {
   const started = performance.now()
   const elapsed = () => Math.max(0, Math.round(performance.now() - started))
   // The access key travels in a header, so the ping must not be able to hand
@@ -472,6 +477,8 @@ export async function probeRelay(url: string, access: string): Promise<RelayProb
   if (!isSafeRelayUrl(url)) {
     return { reachable: false, status: 0, ms: elapsed() }
   }
+  const budget = AbortSignal.timeout(PROBE_TIMEOUT_MS)
+  const signal = halt === undefined ? budget : AbortSignal.any([budget, halt])
   try {
     const res = await fetch(url, {
       method: "GET",
@@ -480,7 +487,7 @@ export async function probeRelay(url: string, access: string): Promise<RelayProb
         "x-relay-control": "ping",
       },
       redirect: "manual",
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal,
     })
     const status = res.status
     // A redirect is not a relay answering: following it would carry the
@@ -495,8 +502,9 @@ export async function probeRelay(url: string, access: string): Promise<RelayProb
     try {
       // The body is read through a cap, not with `json()`: an exit the user
       // added answers this ping, and a body that never ends would fill the
-      // memory until the timeout fires.
-      const text = await readBody(res, 2000, PROBE_BODY_LIMIT)
+      // memory until the timeout fires. The signal ends the read too, so a
+      // relay that answers and then trickles its body cannot hold an unload.
+      const text = await readBody(res, 2000, PROBE_BODY_LIMIT, signal)
       data = text === undefined ? undefined : (JSON.parse(text) as unknown)
     } catch {
       data = undefined
